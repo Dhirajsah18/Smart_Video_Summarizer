@@ -2,19 +2,25 @@ import os
 import re
 from collections import Counter
 
-from transformers import pipeline
-
 SUMMARIZER_MODEL = os.getenv("SUMMARIZER_MODEL", "sshleifer/distilbart-cnn-12-6").strip() or "sshleifer/distilbart-cnn-12-6"
 _summarizer = None
 
 SUPPORTED_SUMMARY_STYLES = {"general", "business", "student", "casual"}
 FAST_SUMMARY_TRIGGER_WORDS = int(os.getenv("FAST_SUMMARY_TRIGGER_WORDS", "1800"))
 FAST_KEY_POINT_TRIGGER_SEGMENTS = int(os.getenv("FAST_KEY_POINT_TRIGGER_SEGMENTS", "40"))
+FAST_PROCESSING_MODE = str(os.getenv("FAST_PROCESSING_MODE", "true")).strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 
 
 def _get_summarizer():
     global _summarizer
     if _summarizer is None:
+        from transformers import pipeline
+
         # Lazy-loading avoids paying model startup cost on every server boot.
         _summarizer = pipeline("summarization", model=SUMMARIZER_MODEL)
     return _summarizer
@@ -38,6 +44,63 @@ def _normalize_sentence(sentence):
 
 def _tokenize(text):
     return re.findall(r"[a-zA-Z0-9']+", (text or "").lower())
+
+
+def _collapse_repeated_phrases(text, max_phrase_len=8, max_keep_repeats=2):
+    words = re.findall(r"\S+", (text or "").strip())
+    if not words:
+        return ""
+
+    cleaned = []
+    i = 0
+    total = len(words)
+
+    while i < total:
+        collapsed = False
+        max_n = min(max_phrase_len, (total - i) // 2)
+        for n in range(max_n, 0, -1):
+            phrase = words[i : i + n]
+            repeats = 1
+            while i + (repeats + 1) * n <= total and words[i + repeats * n : i + (repeats + 1) * n] == phrase:
+                repeats += 1
+
+            if repeats >= 3:
+                keep = min(max_keep_repeats, repeats)
+                for _ in range(keep):
+                    cleaned.extend(phrase)
+                i += repeats * n
+                collapsed = True
+                break
+
+        if not collapsed:
+            cleaned.append(words[i])
+            i += 1
+
+    # Collapse noisy single-word repetition artifacts.
+    deduped = []
+    for token in cleaned:
+        if len(deduped) >= 2 and deduped[-1].lower() == token.lower() == deduped[-2].lower():
+            continue
+        deduped.append(token)
+
+    return " ".join(deduped).strip()
+
+
+def _looks_low_quality(text):
+    tokens = _tokenize(text)
+    if len(tokens) < 16:
+        return False
+
+    unique_ratio = len(set(tokens)) / max(1, len(tokens))
+    if unique_ratio < 0.33:
+        return True
+
+    if re.search(r"\b([a-zA-Z0-9']+(?:\s+[a-zA-Z0-9']+){0,6})\b(?:\s+\1\b){2,}", (text or ""), re.IGNORECASE):
+        return True
+
+    counts = Counter(tokens)
+    top_frequency = max(counts.values())
+    return top_frequency / max(1, len(tokens)) > 0.24
 
 
 def _extractive_summary_ranked(text, summary_length="medium"):
@@ -179,7 +242,7 @@ def summarize_text(text, summary_length="medium", summary_style="general"):
     if not words:
         return "No speech detected in the uploaded video."
 
-    if len(words) >= FAST_SUMMARY_TRIGGER_WORDS:
+    if FAST_PROCESSING_MODE or len(words) >= FAST_SUMMARY_TRIGGER_WORDS:
         base_summary = _extractive_summary_ranked(text, summary_length=summary_length)
         return _apply_summary_style(base_summary, summary_style)
 
@@ -221,7 +284,7 @@ def generate_time_key_points(segments, max_points=8, window_seconds=120):
     if not segments:
         return []
 
-    fast_mode = len(segments) >= FAST_KEY_POINT_TRIGGER_SEGMENTS
+    fast_mode = FAST_PROCESSING_MODE or len(segments) >= FAST_KEY_POINT_TRIGGER_SEGMENTS
 
     grouped = []
     current_group = []
@@ -274,6 +337,14 @@ def generate_time_key_points(segments, max_points=8, window_seconds=120):
                 do_sample=False,
             )
             point_text = result[0]["summary_text"].strip()
+
+        point_text = _collapse_repeated_phrases(point_text)
+        point_text = _normalize_sentence(point_text)
+
+        # If model output still looks repetitive/noisy, fall back to extractive mode.
+        if _looks_low_quality(point_text):
+            point_text = _extractive_summary_ranked(chunk_text, summary_length="short")
+            point_text = _normalize_sentence(_collapse_repeated_phrases(point_text))
 
         points.append(
             {

@@ -4,7 +4,13 @@ gunicorn
 python-multipart 
 moviepy 
 openai-whisper 
+faster-whisper
 transformers 
 sentencepiece 
+sentence-transformers
 torch 
 ffmpeg-python
+PyMySQL
+yt-dlp
+pytest
+httpx

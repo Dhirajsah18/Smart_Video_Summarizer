@@ -1,8 +1,8 @@
 import os
 import re
 
-import torch
-import whisper
+TRANSCRIBE_BACKEND = os.getenv("TRANSCRIBE_BACKEND", "auto").strip().lower() or "auto"
+FASTER_WHISPER_COMPUTE_TYPE = os.getenv("FASTER_WHISPER_COMPUTE_TYPE", "int8").strip() or "int8"
 
 DEFAULT_MODEL_NAME = os.getenv("WHISPER_MODEL", "tiny").strip() or "tiny"
 ENGLISH_MODEL_NAME = os.getenv("WHISPER_ENGLISH_MODEL", "tiny.en").strip() or "tiny.en"
@@ -24,9 +24,19 @@ WHISPER_HINGLISH_PROMPT = (
 )
 
 _models = {}
+_faster_models = {}
 
-if WHISPER_CPU_THREADS > 0:
-    torch.set_num_threads(WHISPER_CPU_THREADS)
+
+def _should_use_faster_whisper():
+    if TRANSCRIBE_BACKEND == "whisper":
+        return False
+    try:
+        import faster_whisper  # noqa: F401
+        return True
+    except ImportError:
+        if TRANSCRIBE_BACKEND == "faster-whisper":
+            raise RuntimeError("TRANSCRIBE_BACKEND=faster-whisper is set, but faster-whisper is not installed.")
+        return False
 
 
 def _resolve_model_name(task="translate", language=None):
@@ -41,6 +51,8 @@ def _resolve_model_name(task="translate", language=None):
 
 
 def get_model(task="translate", language=None):
+    import whisper
+
     model_name = _resolve_model_name(task=task, language=language)
     model = _models.get(model_name)
     if model is None:
@@ -49,7 +61,60 @@ def get_model(task="translate", language=None):
     return model
 
 
+def _get_faster_model(task="translate", language=None):
+    import torch
+    from faster_whisper import WhisperModel
+
+    model_name = _resolve_model_name(task=task, language=language)
+    model = _faster_models.get(model_name)
+    if model is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        compute_type = "float16" if device == "cuda" else FASTER_WHISPER_COMPUTE_TYPE
+        kwargs = {"device": device, "compute_type": compute_type}
+        if WHISPER_CPU_THREADS > 0:
+            kwargs["cpu_threads"] = WHISPER_CPU_THREADS
+        model = WhisperModel(model_name, **kwargs)
+        _faster_models[model_name] = model
+    return model
+
+
+def _transcribe_with_faster_whisper(audio_path, task="translate", language=None):
+    model = _get_faster_model(task=task, language=language)
+    raw_segments, info = model.transcribe(
+        audio_path,
+        task=task,
+        language=language or None,
+        beam_size=WHISPER_BEAM_SIZE,
+        best_of=WHISPER_BEST_OF,
+        temperature=0.0,
+        condition_on_previous_text=False,
+        initial_prompt=WHISPER_HINGLISH_PROMPT,
+        vad_filter=True,
+    )
+    segments = []
+    text_parts = []
+    for seg in raw_segments:
+        seg_text = (seg.text or "").strip()
+        if seg_text:
+            text_parts.append(seg_text)
+        segments.append(
+            {
+                "start": float(seg.start),
+                "end": float(seg.end),
+                "text": seg_text,
+            }
+        )
+    return {
+        "text": " ".join(text_parts).strip(),
+        "language": getattr(info, "language", language),
+        "segments": segments,
+    }
+
+
 def transcribe_audio(audio_path, task="translate", language=None):
+    if _should_use_faster_whisper():
+        return _transcribe_with_faster_whisper(audio_path, task=task, language=language)
+
     model = get_model(task=task, language=language)
     base_options = {
         "task": task,

@@ -1,11 +1,9 @@
 import subprocess
 
-
 def _run_ffmpeg_extract(cmd):
     result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"Audio extraction failed: {result.stderr.strip()}")
-
 
 def _build_command(video_path, output_path, audio_filter=None):
     cmd = [

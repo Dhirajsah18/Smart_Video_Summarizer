@@ -1,64 +1,115 @@
 # Smart Video Summarizer
 
-AI-powered full-stack app that uploads a video, extracts speech, generates a summary, and supports transcript-grounded Q&A with export options.
+AI-powered full-stack app that processes videos and returns:
 
-## What It Does
+- Transcript (optional speaker diarization)
+- Summary
+- Time-based key points
+- Suggested follow-up questions
+- Transcript-grounded Q&A
 
-- Upload a video from the web UI and process it through the backend pipeline.
-- Extract audio, transcribe or translate speech with Whisper, and summarize the result.
-- Generate time-based key points and suggested follow-up questions.
-- Answer questions using the uploaded video transcript as grounded context.
-- Optionally run content moderation before processing.
-- Export the final result as TXT, PDF, or DOCX.
+## Architecture
 
-## Features
+### Backend
 
-- Transcription modes: `translate` for English output and `transcribe` for original-language output.
-- Source language hint support with `auto` or a 2-letter code such as `hi` or `fr`.
-- Summary lengths: `short`, `medium`, and `long`.
-- Summary styles: `general`, `business`, `student`, and `casual`.
-- Optional speaker diarization with speaker labels in the transcript.
-- Time-based key points with readable timestamps.
-- Suggested follow-up questions generated from the summary and transcript.
-- Job polling for async processing so long videos can run in the background.
-- Job history stored in SQLite under `backend/outputs/job_history.sqlite3`.
+- FastAPI app entry: `backend/main.py`
+- Config: `backend/config.py`
+- Routes: `backend/routes/video.py`
+- Schemas: `backend/schemas.py`
+- Processing pipeline: `backend/utils/video_pipeline.py`
+- Job store: MySQL via `backend/utils/job_store.py`
 
-## Tech Stack
+### Frontend
 
-- Frontend: React, Vite, Tailwind CSS, Axios
-- Backend: FastAPI, Uvicorn, Python
-- AI/ML: Whisper, Hugging Face Transformers, SentencePiece, PyTorch
-- Media tools: FFmpeg, MoviePy
+- React + Vite app in `frontend/`
+- API base URL via `VITE_API_URL`
 
-## Project Layout
+## Project Structure
 
 ```text
 AI-video_summarizer/
-|-- backend/
-|   |-- main.py
-|   |-- requirements.txt
-|   |-- uploads/
-|   |-- outputs/
-|   `-- utils/
-|       |-- diarize.py
-|       |-- extract_audio.py
-|       |-- job_store.py
-|       |-- moderation.py
-|       |-- rag.py
-|       |-- summarize.py
-|       `-- transcribe.py
-|-- frontend/
-|   |-- package.json
-|   |-- vite.config.js
-|   `-- src/
-`-- README.md
+├── README.md
+├── backend/
+│   ├── .env
+│   ├── .env.example
+│   ├── config.py
+│   ├── Dockerfile
+│   ├── main.py
+│   ├── render-build.sh
+│   ├── requirements.txt
+│   ├── schemas.py
+│   ├── outputs/
+│   │   ├── audio.wav
+│   │   └── job_history.sqlite3
+│   ├── routes/
+│   │   ├── __init__.py
+│   │   └── video.py
+│   ├── uploads/
+│   ├── utils/
+│   │   ├── diarize.py
+│   │   ├── extract_audio.py
+│   │   ├── job_store.py
+│   │   ├── moderation.py
+│   │   ├── rag.py
+│   │   ├── summarize.py
+│   │   ├── transcribe.py
+│   │   └── video_pipeline.py
+│   ├── venv/                # local Python environment
+│   └── __pycache__/
+└── frontend/
+    ├── .env
+    ├── .env.example
+    ├── README.md
+    ├── eslint.config.js
+    ├── index.html
+    ├── package.json
+    ├── package-lock.json
+    ├── vite.config.js
+    ├── public/
+    ├── src/
+    │   ├── api.js
+    │   ├── App.jsx
+    │   ├── index.css
+    │   ├── main.jsx
+    │   ├── assets/
+    │   └── components/
+    │       ├── AppHeader.jsx
+    │       ├── ProcessingProgress.jsx
+    │       ├── QuestionAnswerPanel.jsx
+    │       ├── ResultsSection.jsx
+    │       └── UploadSection.jsx
+    ├── dist/                # production build output
+    └── node_modules/        # installed frontend dependencies
 ```
+
+## Features
+
+- Upload video files or process YouTube / public video URLs (`yt-dlp`)
+- Whisper transcription (`faster-whisper` or `openai-whisper`, `translate` / `transcribe`, Hinglish support)
+- Summary lengths: `short`, `medium`, `long`
+- Summary styles: `general`, `business`, `student`, `casual`
+- Time key points with anti-repetition cleanup & clickable timestamp seeking
+- Hybrid semantic + lexical RAG Q&A with optional LLM synthesis
+- Real-time job progress via Server-Sent Events (SSE) with polling fallback
+- Export summaries to TXT, PDF, and DOCX
+
+## API Endpoints
+
+- `GET /` health check
+- `GET /health/startup` MySQL connectivity check
+- `POST /process-video` upload and process video (with size & extension validation)
+- `POST /process-video-url` download and process video from a URL
+- `GET /video-jobs/{job_id}` get job status/result
+- `GET /video-jobs/{job_id}/stream` stream real-time job updates via SSE
+- `GET /video-jobs` list recent jobs
+- `POST /ask-video` ask question from transcript context
 
 ## Requirements
 
-- Python 3.10 or newer
-- Node.js 18 or newer
-- FFmpeg available on PATH
+- Python 3.10+
+- Node.js 18+
+- FFmpeg in PATH
+- MySQL 8+ (or compatible)
 
 Check FFmpeg:
 
@@ -66,7 +117,7 @@ Check FFmpeg:
 ffmpeg -version
 ```
 
-## Setup
+## Local Setup
 
 ### 1. Backend
 
@@ -75,69 +126,78 @@ cd backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Backend health check:
+Create or update `backend/.env`:
 
-```text
-GET http://127.0.0.1:8000/
+```env
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3306
+MYSQL_USER=root
+MYSQL_PASSWORD=
+MYSQL_DATABASE=ai_video_summarizer
+MYSQL_TABLE=video_jobs
+
+ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174
+ALLOWED_ORIGIN_REGEX=^https?://(localhost|127\.0\.0\.1)(:\d+)?$
+
+ASYNC_VIDEO_PROCESSING=true
+VIDEO_PROCESSING_WORKERS=2
+
+WHISPER_MODEL=base
+WHISPER_ENGLISH_MODEL=base.en
+WHISPER_BEAM_SIZE=1
+WHISPER_BEST_OF=1
+WHISPER_AUTO_LANGUAGE_RETRY=false
+
+FAST_PROCESSING_MODE=true
+SUMMARIZER_MODEL=sshleifer/distilbart-cnn-12-6
+FAST_SUMMARY_TRIGGER_WORDS=1800
+FAST_KEY_POINT_TRIGGER_SEGMENTS=40
+```
+
+Run backend:
+
+```powershell
+uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 ### 2. Frontend
 
-Open a new terminal:
-
 ```powershell
 cd frontend
 npm install
+```
+
+Create or update `frontend/.env`:
+
+```env
+VITE_API_URL=http://127.0.0.1:8000
+```
+
+Run frontend:
+
+```powershell
 npm run dev
 ```
 
-By default the frontend talks to `http://127.0.0.1:8000`. To change it, set `VITE_API_URL` (or `VITE_API_BASE_URL`) in the frontend environment.
-
-## Configuration
-
-Useful backend environment variables:
-
-- `ALLOWED_ORIGINS`: CORS allowlist, default `http://localhost:5173`
-- `ALLOWED_ORIGIN_REGEX`: optional regex for dynamic origins (for example Vercel preview URLs)
-- `ASYNC_VIDEO_PROCESSING`: queue video jobs in the background, default `true`
-- `VIDEO_PROCESSING_WORKERS`: worker count for async jobs, default `2`
-- `CONTENT_MODERATION_ENABLED`: enable moderation service calls, default `false`
-- `CONTENT_MODERATION_API_URL`: moderation service URL
-- `CONTENT_MODERATION_API_KEY`: moderation service API key
-- `CONTENT_MODERATION_THRESHOLD`: moderation confidence threshold, default `0.65`
-- `CONTENT_MODERATION_FRAME_INTERVAL_SECONDS`: frame sampling interval, default `4`
-- `CONTENT_MODERATION_MAX_FRAMES`: max frames to inspect, default `6`
-- `CONTENT_MODERATION_TIMEOUT_SECONDS`: moderation request timeout, default `20`
-- `CONTENT_MODERATION_ALLOW_BYPASS`: allow processing when moderation is disabled, default `true`
-- `WHISPER_MODEL`: Whisper model name, default `tiny`
-- `WHISPER_ENGLISH_MODEL`: English-only Whisper model, default `tiny.en`
-- `WHISPER_BEAM_SIZE`: Whisper beam size, default `1`
-- `WHISPER_BEST_OF`: Whisper best-of count, default `1`
-- `WHISPER_CPU_THREADS`: optional CPU thread limit
-- `WHISPER_HINGLISH_PROMPT`: custom prompt for code-switched speech
-- `SUMMARIZER_MODEL`: summarization model, default `sshleifer/distilbart-cnn-12-6`
-- `FAST_SUMMARY_TRIGGER_WORDS`: use extractive fast path above this word count, default `1800`
-- `FAST_KEY_POINT_TRIGGER_SEGMENTS`: use fast key-point path above this segment count, default `40`
-- `PYANNOTE_TOKEN` or `HUGGINGFACE_TOKEN`: optional token for speaker diarization
-
 ## API Endpoints
 
-- `GET /`: simple backend health response
-- `POST /process-video`: upload and process a video
-- `GET /video-jobs/{job_id}`: fetch job progress and result
-- `GET /video-jobs`: list recent jobs
-- `POST /ask-video`: ask a question against the transcript
+- `GET /` health check
+- `POST /process-video` upload and process video
+- `GET /video-jobs/{job_id}` get job status/result
+- `GET /video-jobs` list recent jobs
+- `POST /ask-video` ask question from transcript context
 
-## Notes
+## Production Notes
 
-- Uploaded files are written to `backend/uploads/` during processing and cleaned up after the job finishes.
-- Generated artifacts and job history live under `backend/outputs/`.
-- Long videos can take a while; use the job status endpoint if the frontend shows a queued state.
+- Use managed MySQL in production.
+- Keep `ASYNC_VIDEO_PROCESSING=true`.
+- Restrict `ALLOWED_ORIGINS` to exact frontend domains.
+- Tune `VIDEO_PROCESSING_WORKERS` based on CPU/RAM.
 
 ## Troubleshooting
 
-- If transcription fails immediately, verify FFmpeg is installed and reachable from the backend process.
-- If diarization is enabled but unavailable, add a valid Hugging Face or PyAnnote token.
+- `WinError 10048`: port already in use. Kill old uvicorn process or use a different port.
+- CORS errors: verify `ALLOWED_ORIGINS` contains exact frontend origin.
+- Slow processing: keep `FAST_PROCESSING_MODE=true` and disable diarization when not needed.

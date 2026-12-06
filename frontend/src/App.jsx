@@ -1,19 +1,42 @@
-import React, { useEffect, useRef, useState } from "react";
-import { saveAs } from "file-saver";
-import { Document, Packer, Paragraph, TextRun } from "docx";
-import { jsPDF } from "jspdf";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import api from "./api";
 import AppHeader from "./components/AppHeader";
 import UploadSection from "./components/UploadSection";
 import ResultsSection from "./components/ResultsSection";
+import { useVideoJob } from "./hooks/useVideoJob";
+import {
+  downloadSummaryDocx,
+  downloadSummaryPdf,
+  downloadSummaryTxt,
+} from "./utils/exportSummary";
 
 const apiBaseUrl =
   import.meta.env.VITE_API_URL ||
-  import.meta.env.VITE_API_BASE_URL ||
   "http://127.0.0.1:8000";
 
+function buildNetworkErrorMessage(error) {
+  const code = error?.code || "";
+  const message = String(error?.message || "");
+  const requestPath = error?.config?.url || "";
+  const requestTarget = requestPath
+    ? requestPath.startsWith("http")
+      ? requestPath
+      : `${apiBaseUrl}${requestPath.startsWith("/") ? "" : "/"}${requestPath}`
+    : apiBaseUrl;
+
+  if (code === "ECONNABORTED" || /timeout/i.test(message)) {
+    return `Request timed out while contacting ${requestTarget}. Backend may still be processing. Try again or check backend logs.`;
+  }
+
+  if (code === "ERR_NETWORK" || message === "Network Error") {
+    return `Could not reach backend at ${apiBaseUrl}. Confirm the backend is running and reachable from ${window.location.origin}.`;
+  }
+
+  return `Network/CORS error while calling ${requestTarget}. Backend may be down, blocked by CORS, or API URL is wrong. Current API URL: ${apiBaseUrl}`;
+}
+
 const processingStages = [
-  { key: "uploading", label: "Uploading Video" },
+  { key: "uploading", label: "Preparing Video" },
   { key: "moderating", label: "Checking Content Safety" },
   { key: "extracting", label: "Extracting Audio" },
   { key: "transcribing", label: "Transcribing Speech" },
@@ -21,14 +44,16 @@ const processingStages = [
 ];
 
 const stageLabelMap = {
-  queued: "Uploading video",
+  queued: "Preparing video",
   uploading: "Uploading video",
+  downloading: "Downloading video from URL",
   moderating: "Checking content safety",
   extracting: "Extracting audio",
   transcribing: "Transcribing speech",
   summarizing: "Generating summary",
   completed: "Summary ready",
   failed: "Processing failed",
+  download_failed: "Video URL download failed",
   moderation_rejected: "Content blocked by moderation",
   moderation_error: "Moderation service error",
   moderation_config_error: "Moderation misconfigured",
@@ -41,6 +66,8 @@ const stageLabelMap = {
 const stageToProgressStage = {
   queued: "uploading",
   uploading: "uploading",
+  downloading: "uploading",
+  download_failed: "uploading",
   moderating: "moderating",
   extracting: "extracting",
   transcribing: "transcribing",
@@ -61,9 +88,9 @@ export default function App() {
   const videoUploadRef = useRef(null);
   const videoPlayerRef = useRef(null);
   const progressIntervalRef = useRef(null);
-  const jobPollTimeoutRef = useRef(null);
-  const activeJobIdRef = useRef(null);
 
+  const [inputMode, setInputMode] = useState("file");
+  const [videoUrl, setVideoUrl] = useState("");
   const [file, setFile] = useState(null);
   const [fileName, setFileName] = useState("No file selected");
   const [previewURL, setPreviewURL] = useState(null);
@@ -98,19 +125,79 @@ export default function App() {
   const [progressStep, setProgressStep] = useState("Waiting to start");
   const [progressStage, setProgressStage] = useState("uploading");
 
-  useEffect(() => {
-    const videoElement = videoPlayerRef.current;
-
-    return () => {
-      if (videoElement && videoElement.src) {
-        try {
-          URL.revokeObjectURL(videoElement.src);
-        } catch (e) {
-          console.error("Error revoking object URL:", e);
-        }
-      }
-    };
+  const stopProgressSimulation = useCallback(() => {
+    if (progressIntervalRef.current) {
+      clearInterval(progressIntervalRef.current);
+      progressIntervalRef.current = null;
+    }
   }, []);
+
+  const applyProcessingResult = useCallback((data) => {
+    if (data?.filename && inputMode === "url") {
+      setFileName(data.filename);
+    }
+    setSummaryHTML(data.summary || "No summary returned from server.");
+    setTranscriptText(data.transcript_text || "");
+    setTranscriptSegments(Array.isArray(data.transcript_segments) ? data.transcript_segments : []);
+    setTimeKeyPoints(Array.isArray(data.time_key_points) ? data.time_key_points : []);
+    setSuggestedQuestions(Array.isArray(data.suggested_questions) ? data.suggested_questions : []);
+    setSpeakerDiarization(
+      data.speaker_diarization || {
+        enabled: false,
+        method: null,
+        available: false,
+        warning: null,
+        speakers: [],
+      }
+    );
+  }, [inputMode]);
+
+  const applyJobProgress = useCallback((job) => {
+    const stage = String(job?.stage || job?.status || "").toLowerCase();
+    const progressValue = Number(job?.progress);
+    const safeProgress = Number.isFinite(progressValue) ? Math.max(0, Math.min(100, progressValue)) : null;
+    const mappedStage = stageToProgressStage[stage] || "uploading";
+    const label = stageLabelMap[stage] || stageLabelMap[mappedStage] || "Processing video";
+
+    if (safeProgress !== null) {
+      setProgressPercent(safeProgress);
+    }
+    setProgressStage(mappedStage);
+    setProgressStep(label);
+  }, []);
+
+  const handleJobCompleted = useCallback(
+    (job) => {
+      stopProgressSimulation();
+      applyProcessingResult(job.result || job);
+      setProgressPercent(100);
+      setProgressStage("summarizing");
+      setProgressStep("Summary ready");
+      setLoadingSummarize(false);
+    },
+    [applyProcessingResult, stopProgressSimulation]
+  );
+
+  const handleJobFailed = useCallback(
+    (message) => {
+      stopProgressSimulation();
+      setErrorMessage(message || "Processing failed.");
+      setLoadingSummarize(false);
+    },
+    [stopProgressSimulation]
+  );
+
+  const handleJobWaiting = useCallback(() => {
+    setProgressStep("Waiting for job status update");
+  }, []);
+
+  const { activeJobIdRef, startJobTracking, stopJobTracking } = useVideoJob({
+    apiBaseUrl,
+    onProgress: applyJobProgress,
+    onCompleted: handleJobCompleted,
+    onFailed: handleJobFailed,
+    onWaiting: handleJobWaiting,
+  });
 
   useEffect(() => {
     const prev = previewURL;
@@ -127,14 +214,9 @@ export default function App() {
 
   useEffect(() => {
     return () => {
-      if (progressIntervalRef.current) {
-        clearInterval(progressIntervalRef.current);
-      }
-      if (jobPollTimeoutRef.current) {
-        clearTimeout(jobPollTimeoutRef.current);
-      }
+      stopProgressSimulation();
     };
-  }, []);
+  }, [stopProgressSimulation]);
 
   function handleBrowseClick() {
     videoUploadRef.current && videoUploadRef.current.click();
@@ -142,8 +224,7 @@ export default function App() {
 
   function onFileChange(e) {
     if (e.target.files && e.target.files.length > 0) {
-      const selectedFile = e.target.files[0];
-      handleFile(selectedFile);
+      handleFile(e.target.files[0]);
     }
   }
 
@@ -223,9 +304,7 @@ export default function App() {
   }
 
   function startProgressSimulation() {
-    if (progressIntervalRef.current) {
-      clearInterval(progressIntervalRef.current);
-    }
+    stopProgressSimulation();
     progressIntervalRef.current = setInterval(() => {
       setProgressPercent((prev) => {
         let increment = 0.6;
@@ -242,281 +321,34 @@ export default function App() {
     }, 400);
   }
 
-  function stopProgressSimulation() {
-    if (progressIntervalRef.current) {
-      clearInterval(progressIntervalRef.current);
-      progressIntervalRef.current = null;
-    }
-  }
-
-  function stopJobPolling() {
-    if (jobPollTimeoutRef.current) {
-      clearTimeout(jobPollTimeoutRef.current);
-      jobPollTimeoutRef.current = null;
-    }
-  }
-
-  function applyProcessingResult(data) {
-    setSummaryHTML(data.summary || "No summary returned from server.");
-    setTranscriptText(data.transcript_text || "");
-    setTranscriptSegments(Array.isArray(data.transcript_segments) ? data.transcript_segments : []);
-    setTimeKeyPoints(Array.isArray(data.time_key_points) ? data.time_key_points : []);
-    setSuggestedQuestions(Array.isArray(data.suggested_questions) ? data.suggested_questions : []);
-    setSpeakerDiarization(
-      data.speaker_diarization || {
-        enabled: false,
-        method: null,
-        available: false,
-        warning: null,
-        speakers: [],
-      }
-    );
-  }
-
-  function applyJobProgress(job) {
-    const stage = String(job?.stage || job?.status || "").toLowerCase();
-    const progressValue = Number(job?.progress);
-    const safeProgress = Number.isFinite(progressValue) ? Math.max(0, Math.min(100, progressValue)) : null;
-    const mappedStage = stageToProgressStage[stage] || "uploading";
-    const label = stageLabelMap[stage] || stageLabelMap[mappedStage] || "Processing video";
-
-    if (safeProgress !== null) {
-      setProgressPercent(safeProgress);
-    }
-    setProgressStage(mappedStage);
-    setProgressStep(label);
-  }
-
-  async function pollJobStatus(jobId) {
-    if (!jobId || activeJobIdRef.current !== jobId) {
-      return;
-    }
-
-    try {
-      const response = await api.get(`/video-jobs/${jobId}`);
-      const job = response.data || {};
-
-      if (activeJobIdRef.current !== jobId) {
-        return;
-      }
-
-      applyJobProgress(job);
-
-      const normalizedStatus = String(job.status || "").toLowerCase();
-      if (normalizedStatus === "completed") {
-        stopJobPolling();
-        stopProgressSimulation();
-        applyProcessingResult(job.result || job);
-        setProgressPercent(100);
-        setProgressStage("summarizing");
-        setProgressStep("Summary ready");
-        setLoadingSummarize(false);
-        return;
-      }
-
-      if (normalizedStatus === "failed") {
-        stopJobPolling();
-        stopProgressSimulation();
-        setErrorMessage(job.error_message || "Processing failed.");
-        setLoadingSummarize(false);
-        return;
-      }
-
-      jobPollTimeoutRef.current = setTimeout(() => {
-        void pollJobStatus(jobId);
-      }, 2500);
-    } catch (error) {
-      if (activeJobIdRef.current !== jobId) {
-        return;
-      }
-
-      const status = error?.response?.status;
-      if (status === 404) {
-        stopJobPolling();
-        stopProgressSimulation();
-        activeJobIdRef.current = null;
-        setLoadingSummarize(false);
-        setErrorMessage(
-          "Processing job not found on backend (404). This usually happens if the server restarted or job state was reset. Please upload and process the video again."
-        );
-        return;
-      }
-
-      setProgressStep("Waiting for job status update");
-      jobPollTimeoutRef.current = setTimeout(() => {
-        void pollJobStatus(jobId);
-      }, 4000);
-    }
-  }
-
-  function makeSafeBaseName(name) {
-    const base = (name || "summary")
-      .replace(/\.[^/.]+$/, "")
-      .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "_")
-      .trim();
-    return base || "summary";
-  }
-
-  function buildSummaryExportText() {
-    const lines = [];
-    lines.push("AI Video Summarizer Export");
-    lines.push("");
-    lines.push("Summary");
-    lines.push(summaryHTML || "No summary available.");
-    lines.push("");
-
-    if (timeKeyPoints.length > 0) {
-      lines.push("Time-Based Key Points");
-      timeKeyPoints.forEach((item, idx) => {
-        const label = `${item.start_label || "00:00"} - ${item.end_label || "00:00"}`;
-        lines.push(`${idx + 1}. [${label}] ${item.point || ""}`);
-      });
-      lines.push("");
-    }
-
-    if (qaAnswer) {
-      lines.push("Interactive Q&A");
-      lines.push(qaAnswer);
-      lines.push("");
-    }
-
-    lines.push("Transcript");
-    lines.push(transcriptText || "No transcript available.");
-    return lines.join("\n");
-  }
-
-  function handleDownloadTxt() {
-    const baseName = makeSafeBaseName(fileName);
-    const blob = new Blob([buildSummaryExportText()], { type: "text/plain;charset=utf-8" });
-    saveAs(blob, `${baseName}_summary.txt`);
-  }
-
-  function handleDownloadPdf() {
-    const baseName = makeSafeBaseName(fileName);
-    const doc = new jsPDF({ unit: "pt", format: "a4" });
-    const pageWidth = doc.internal.pageSize.getWidth();
-    const pageHeight = doc.internal.pageSize.getHeight();
-    const marginX = 44;
-    const marginY = 52;
-    const lineHeight = 18;
-    let cursorY = marginY;
-
-    const writeSection = (title, content) => {
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(13);
-      if (cursorY > pageHeight - marginY) {
-        doc.addPage();
-        cursorY = marginY;
-      }
-      doc.text(title, marginX, cursorY);
-      cursorY += lineHeight;
-
-      doc.setFont("helvetica", "normal");
-      doc.setFontSize(11);
-      const wrapped = doc.splitTextToSize(content || "-", pageWidth - marginX * 2);
-      wrapped.forEach((line) => {
-        if (cursorY > pageHeight - marginY) {
-          doc.addPage();
-          cursorY = marginY;
-        }
-        doc.text(line, marginX, cursorY);
-        cursorY += 14;
-      });
-      cursorY += 10;
-    };
-
-    writeSection("Summary", summaryHTML || "No summary available.");
-    const keyPointsText =
-      timeKeyPoints.length > 0
-        ? timeKeyPoints
-            .map(
-              (item, idx) =>
-                `${idx + 1}. [${item.start_label || "00:00"} - ${item.end_label || "00:00"}] ${
-                  item.point || ""
-                }`
-            )
-            .join("\n")
-        : "No key points available.";
-    writeSection("Time-Based Key Points", keyPointsText);
-    if (qaAnswer) {
-      writeSection("Interactive Q&A", qaAnswer);
-    }
-    writeSection("Transcript", transcriptText || "No transcript available.");
-
-    doc.save(`${baseName}_summary.pdf`);
-  }
-
-  async function handleDownloadDocx() {
-    const baseName = makeSafeBaseName(fileName);
-    const children = [
-      new Paragraph({
-        children: [new TextRun({ text: "AI Video Summarizer Export", bold: true, size: 30 })],
-        spacing: { after: 260 },
-      }),
-      new Paragraph({
-        children: [new TextRun({ text: "Summary", bold: true, size: 26 })],
-      }),
-      new Paragraph(summaryHTML || "No summary available."),
-      new Paragraph(""),
-      new Paragraph({
-        children: [new TextRun({ text: "Time-Based Key Points", bold: true, size: 26 })],
-      }),
-    ];
-
-    if (timeKeyPoints.length === 0) {
-      children.push(new Paragraph("No key points available."));
-    } else {
-      timeKeyPoints.forEach((item, idx) => {
-        children.push(
-          new Paragraph(
-            `${idx + 1}. [${item.start_label || "00:00"} - ${item.end_label || "00:00"}] ${
-              item.point || ""
-            }`
-          )
-        );
-      });
-    }
-
-    children.push(new Paragraph(""));
-    if (qaAnswer) {
-      children.push(
-        new Paragraph({
-          children: [new TextRun({ text: "Interactive Q&A", bold: true, size: 26 })],
-        })
-      );
-      children.push(new Paragraph(qaAnswer));
-      children.push(new Paragraph(""));
-    }
-    children.push(
-      new Paragraph({
-        children: [new TextRun({ text: "Transcript", bold: true, size: 26 })],
-      })
-    );
-    children.push(new Paragraph(transcriptText || "No transcript available."));
-
-    const doc = new Document({
-      sections: [{ properties: {}, children }],
-    });
-
-    const blob = await Packer.toBlob(doc);
-    saveAs(blob, `${baseName}_summary.docx`);
+  function handleReset() {
+    stopProgressSimulation();
+    stopJobTracking();
+    activeJobIdRef.current = null;
+    setShowResults(false);
+    setLoadingSummarize(false);
+    setErrorMessage("");
   }
 
   const handleSummarizeAPI = async () => {
-    if (!file) {
+    if (inputMode === "file" && !file) {
       alert("Please upload a video file");
       return;
     }
+    if (inputMode === "url" && !videoUrl.trim()) {
+      alert("Please enter a video URL");
+      return;
+    }
 
-    const formData = new FormData();
-    formData.append("file", file);
-    formData.append("summary_length", summaryLength);
-    formData.append("summary_style", summaryStyle);
-    formData.append("output_language", outputLanguage);
-    formData.append("transcription_task", outputLanguage === "english" ? "translate" : "transcribe");
-    formData.append("source_language", sourceLanguage);
-    formData.append("include_key_points", String(includeKeyPoints));
-    formData.append("include_speaker_diarization", String(includeSpeakerDiarization));
+    if (inputMode === "url" && previewURL) {
+      try {
+        URL.revokeObjectURL(previewURL);
+      } catch {
+        // ignore
+      }
+      setPreviewURL(null);
+      setFileName(videoUrl.trim());
+    }
 
     setShowResults(true);
     setLoadingSummarize(true);
@@ -539,28 +371,55 @@ export default function App() {
     setQaError("");
     setProgressPercent(5);
     setProgressStage("uploading");
-    setProgressStep("Uploading video");
+    setProgressStep(inputMode === "url" ? "Downloading video from URL" : "Uploading video");
     startProgressSimulation();
-    stopJobPolling();
+    stopJobTracking();
     activeJobIdRef.current = null;
 
     let keepLoading = false;
 
     try {
-      const res = await api.post("/process-video", formData, {
-        headers: { "Content-Type": "multipart/form-data" },
-        timeout: 10 * 60 * 1000,
-        onUploadProgress: (event) => {
-          if (!event?.total) return;
-          const uploadedPercent = Math.round((event.loaded * 100) / event.total);
-          const scaledPercent = Math.min(18, 5 + uploadedPercent * 0.13);
-          setProgressPercent((prev) => {
-            const next = Math.max(prev, scaledPercent);
-            updateProgressByPercent(next);
-            return next;
-          });
-        },
-      });
+      let res;
+      if (inputMode === "url") {
+        res = await api.post(
+          "/process-video-url",
+          {
+            url: videoUrl.trim(),
+            summary_length: summaryLength,
+            summary_style: summaryStyle,
+            transcription_task: outputLanguage === "english" ? "translate" : "transcribe",
+            source_language: sourceLanguage,
+            include_key_points: includeKeyPoints,
+            include_speaker_diarization: includeSpeakerDiarization,
+          },
+          { timeout: 10 * 60 * 1000 }
+        );
+      } else {
+        const formData = new FormData();
+        formData.append("file", file);
+        formData.append("summary_length", summaryLength);
+        formData.append("summary_style", summaryStyle);
+        formData.append("output_language", outputLanguage);
+        formData.append("transcription_task", outputLanguage === "english" ? "translate" : "transcribe");
+        formData.append("source_language", sourceLanguage);
+        formData.append("include_key_points", String(includeKeyPoints));
+        formData.append("include_speaker_diarization", String(includeSpeakerDiarization));
+
+        res = await api.post("/process-video", formData, {
+          headers: { "Content-Type": "multipart/form-data" },
+          timeout: 10 * 60 * 1000,
+          onUploadProgress: (event) => {
+            if (!event?.total) return;
+            const uploadedPercent = Math.round((event.loaded * 100) / event.total);
+            const scaledPercent = Math.min(18, 5 + uploadedPercent * 0.13);
+            setProgressPercent((prev) => {
+              const next = Math.max(prev, scaledPercent);
+              updateProgressByPercent(next);
+              return next;
+            });
+          },
+        });
+      }
 
       const data = res.data || {};
       if (data?.job_id || res.status === 202 || String(data?.status || "").toLowerCase() === "queued") {
@@ -570,10 +429,9 @@ export default function App() {
         }
 
         keepLoading = true;
-        activeJobIdRef.current = jobId;
         stopProgressSimulation();
         applyJobProgress(data);
-        void pollJobStatus(jobId);
+        startJobTracking(jobId);
       } else {
         applyProcessingResult(data);
         stopProgressSimulation();
@@ -583,19 +441,10 @@ export default function App() {
       }
     } catch (e) {
       stopProgressSimulation();
-      stopJobPolling();
+      stopJobTracking();
       const backendPayload = e?.response?.data;
       const status = e?.response?.status;
       const backendDetail = backendPayload?.detail;
-      const debugInfo = {
-        message: e?.message || "Unknown error",
-        code: e?.code || null,
-        status: status || null,
-        detail: backendDetail || null,
-        response: backendPayload || null,
-        requestUrl: e?.config?.url || null,
-        baseURL: e?.config?.baseURL || null,
-      };
 
       if (typeof backendDetail === "string" && backendDetail.trim()) {
         setErrorMessage(backendDetail);
@@ -604,12 +453,9 @@ export default function App() {
       } else if (status) {
         setErrorMessage(`Request failed with status ${status}. Check backend logs for details.`);
       } else {
-        setErrorMessage(
-          `Network/CORS error. Backend may be down, blocked by CORS, or API URL is wrong. Current API URL: ${apiBaseUrl}`
-        );
+        setErrorMessage(buildNetworkErrorMessage(e));
       }
-      console.error("Summarize API error (raw):", e);
-      console.error("Summarize API error (debug):", debugInfo);
+      console.error("Summarize API error:", e);
     } finally {
       if (!keepLoading) {
         setLoadingSummarize(false);
@@ -680,6 +526,10 @@ export default function App() {
           <UploadSection
             uploadBoxRef={uploadBoxRef}
             videoUploadRef={videoUploadRef}
+            inputMode={inputMode}
+            setInputMode={setInputMode}
+            videoUrl={videoUrl}
+            setVideoUrl={setVideoUrl}
             fileName={fileName}
             summaryLength={summaryLength}
             setSummaryLength={setSummaryLength}
@@ -714,9 +564,15 @@ export default function App() {
             processingStages={processingStages}
             progressStage={progressStage}
             summaryHTML={summaryHTML}
-            handleDownloadTxt={handleDownloadTxt}
-            handleDownloadPdf={handleDownloadPdf}
-            handleDownloadDocx={handleDownloadDocx}
+            handleDownloadTxt={() =>
+              downloadSummaryTxt({ fileName, summaryHTML, timeKeyPoints, qaAnswer, transcriptText })
+            }
+            handleDownloadPdf={() =>
+              downloadSummaryPdf({ fileName, summaryHTML, timeKeyPoints, qaAnswer, transcriptText })
+            }
+            handleDownloadDocx={() =>
+              downloadSummaryDocx({ fileName, summaryHTML, timeKeyPoints, qaAnswer, transcriptText })
+            }
             suggestedQuestions={suggestedQuestions}
             askVideoQuestion={askVideoQuestion}
             questionInput={questionInput}
@@ -730,6 +586,7 @@ export default function App() {
             includeKeyPoints={includeKeyPoints}
             timeKeyPoints={timeKeyPoints}
             speakerDiarization={speakerDiarization}
+            onReset={handleReset}
           />
         )}
       </main>

@@ -1,10 +1,13 @@
 # Python
 __pycache__/
 venv/
+.venv/
 .env
+*.sqlite3
 
 # Node
 node_modules/
+frontend/dist/
 
 # Backend generated folders
 backend/uploads/
@@ -19,6 +22,7 @@ uploads/
 *.mp4
 *.avi
 *.mov
+*.wav
 
 # Logs
 *.log

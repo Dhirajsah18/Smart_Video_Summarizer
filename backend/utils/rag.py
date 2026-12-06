@@ -1,9 +1,25 @@
+import json
+import math
+import os
 import re
 from collections import Counter
+from urllib import error as url_error
+from urllib import request as url_request
 
 MIN_CHUNK_SCORE_FOR_GROUNDED = 0.8
 MIN_SENTENCE_SCORE_FOR_GROUNDED = 0.7
 MIN_QUERY_COVERAGE = 0.2
+MIN_SEMANTIC_SIMILARITY = 0.32
+
+RAG_USE_EMBEDDINGS = str(os.getenv("RAG_USE_EMBEDDINGS", "true")).strip().lower() in {"1", "true", "yes", "on"}
+RAG_EMBEDDING_MODEL = os.getenv("RAG_EMBEDDING_MODEL", "all-MiniLM-L6-v2").strip() or "all-MiniLM-L6-v2"
+RAG_LLM_API_URL = os.getenv("RAG_LLM_API_URL", "").strip()
+RAG_LLM_API_KEY = os.getenv("RAG_LLM_API_KEY", "").strip()
+RAG_LLM_MODEL = os.getenv("RAG_LLM_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+RAG_LLM_TIMEOUT_SECONDS = max(3, int(os.getenv("RAG_LLM_TIMEOUT_SECONDS", "15")))
+
+_EMBEDDING_MODEL_INSTANCE = None
+_EMBEDDING_MODEL_UNAVAILABLE = False
 
 STOPWORDS = {
     "a",
@@ -159,12 +175,14 @@ def _build_transcript_chunks(segments, chunk_word_limit=160, overlap_segments=1)
 
         end = float(current_segments[-1].get("end", start))
         chunk_text = " ".join(item.get("text", "").strip() for item in current_segments).strip()
+        chunk_tokens = _meaningful_tokens(chunk_text)
         chunks.append(
             {
                 "start": start,
                 "end": end,
                 "text": chunk_text,
-                "tokens": Counter(_meaningful_tokens(chunk_text)),
+                "tokens": Counter(chunk_tokens),
+                "bigrams": _bigrams(chunk_tokens),
             }
         )
 
@@ -174,13 +192,107 @@ def _build_transcript_chunks(segments, chunk_word_limit=160, overlap_segments=1)
     return chunks
 
 
-def _score_chunk(chunk, query_tokens):
+def _bigrams(tokens):
+    return {f"{tokens[i]} {tokens[i + 1]}" for i in range(len(tokens) - 1)}
+
+
+def _get_embedding_model():
+    global _EMBEDDING_MODEL_INSTANCE, _EMBEDDING_MODEL_UNAVAILABLE
+    if not RAG_USE_EMBEDDINGS or _EMBEDDING_MODEL_UNAVAILABLE:
+        return None
+    if _EMBEDDING_MODEL_INSTANCE is not None:
+        return _EMBEDDING_MODEL_INSTANCE
+    try:
+        from sentence_transformers import SentenceTransformer
+
+        _EMBEDDING_MODEL_INSTANCE = SentenceTransformer(RAG_EMBEDDING_MODEL)
+        return _EMBEDDING_MODEL_INSTANCE
+    except Exception:
+        _EMBEDDING_MODEL_UNAVAILABLE = True
+        return None
+
+
+def _cosine_similarity(vec_a, vec_b):
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _semantic_chunk_scores(question, chunks):
+    model = _get_embedding_model()
+    if model is None or not chunks:
+        return None
+    try:
+        texts = [question] + [chunk["text"] for chunk in chunks]
+        embeddings = model.encode(texts, normalize_embeddings=True)
+        query_vec = embeddings[0]
+        return [float(_cosine_similarity(query_vec, vec)) for vec in embeddings[1:]]
+    except Exception:
+        return None
+
+
+def _synthesize_with_llm(question, chunks):
+    if not (RAG_LLM_API_URL and RAG_LLM_API_KEY and chunks):
+        return None
+
+    context_block = "\n\n".join(
+        f"[{int(c['start'])}s - {int(c['end'])}s] {c['text']}" for c in chunks
+    )
+    payload = {
+        "model": RAG_LLM_MODEL,
+        "temperature": 0.2,
+        "max_tokens": 220,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You answer questions strictly using the provided video transcript excerpts. "
+                    "If the transcript does not contain the answer, say so clearly. Keep answers concise (45-110 words)."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Transcript excerpts:\n{context_block}\n\nQuestion: {question}",
+            },
+        ],
+    }
+
+    req = url_request.Request(
+        RAG_LLM_API_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {RAG_LLM_API_KEY}",
+        },
+        method="POST",
+    )
+    try:
+        with url_request.urlopen(req, timeout=RAG_LLM_TIMEOUT_SECONDS) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        choices = body.get("choices") or []
+        if choices:
+            content = (choices[0].get("message") or {}).get("content", "").strip()
+            if content:
+                return content
+    except (url_error.URLError, TimeoutError, ValueError, KeyError):
+        return None
+    return None
+
+
+def _score_chunk(chunk, query_tokens, query_bigrams=None):
     if not query_tokens:
         return 0
 
     overlap = sum(min(chunk["tokens"].get(token, 0), count) for token, count in query_tokens.items())
     density_bonus = len([token for token in query_tokens if token in chunk["tokens"]]) * 0.35
-    return overlap + density_bonus
+    bigram_bonus = 0.0
+    if query_bigrams:
+        chunk_bigrams = chunk.get("bigrams") or set()
+        bigram_bonus = len(query_bigrams & chunk_bigrams) * 0.6
+    return overlap + density_bonus + bigram_bonus
 
 
 def _score_sentence(sentence, query_tokens):
@@ -235,17 +347,26 @@ def retrieve_relevant_chunks(question, transcript_segments, max_chunks=4):
 
     query_token_list = _meaningful_tokens(question) + _query_expansion_tokens(question)
     query_tokens = Counter(query_token_list)
-    if not query_tokens:
+    query_bigrams = _bigrams(_meaningful_tokens(question))
+    semantic_scores = _semantic_chunk_scores(question, chunks)
+
+    if not query_tokens and semantic_scores is None:
         return chunks[:max_chunks]
 
-    ranked = sorted(
-        chunks,
-        key=lambda chunk: (_score_chunk(chunk, query_tokens), -chunk["start"]),
-        reverse=True,
-    )
-    selected = [chunk for chunk in ranked if _score_chunk(chunk, query_tokens) > 0][:max_chunks]
+    scored = []
+    for idx, chunk in enumerate(chunks):
+        lexical = _score_chunk(chunk, query_tokens, query_bigrams=query_bigrams)
+        sem = semantic_scores[idx] if semantic_scores is not None else 0.0
+        chunk_copy = dict(chunk)
+        chunk_copy["_lexical_score"] = lexical
+        chunk_copy["_semantic_score"] = sem
+        combined = lexical + (sem * 3.0 if semantic_scores is not None else 0.0)
+        scored.append((combined, -chunk["start"], chunk_copy))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    selected = [item[2] for item in scored if item[0] > 0][:max_chunks]
     if not selected:
-        selected = ranked[:max_chunks]
+        selected = [item[2] for item in scored[:max_chunks]]
 
     return sorted(selected, key=lambda item: item["start"])
 
@@ -355,44 +476,56 @@ def answer_question_from_transcript(question, transcript_text, transcript_segmen
     if not context_parts:
         raise ValueError("Transcript is required to answer questions about the video.")
 
-    core_query_tokens = Counter(_meaningful_tokens(normalized_question))
+    core_token_list = _meaningful_tokens(normalized_question)
+    core_query_tokens = Counter(core_token_list)
+    query_bigrams = _bigrams(core_token_list)
     query_token_list = list(core_query_tokens.elements()) + _query_expansion_tokens(normalized_question)
     query_tokens = Counter(query_token_list)
     if not core_query_tokens:
         return _insufficient_evidence_answer(normalized_question)
 
-    chunk_scores = [_score_chunk(chunk, core_query_tokens) for chunk in chunks]
+    chunk_scores = [_score_chunk(chunk, core_query_tokens, query_bigrams=query_bigrams) for chunk in chunks]
     best_chunk_score = max(chunk_scores) if chunk_scores else 0.0
+    best_semantic_score = max((chunk.get("_semantic_score", 0.0) for chunk in chunks), default=0.0)
     combined_context = " ".join(context_parts)
     coverage_ratio = _query_coverage_ratio(core_query_tokens, combined_context)
+    used_semantic = any(chunk.get("_semantic_score", 0.0) > 0 for chunk in chunks)
 
-    if best_chunk_score < MIN_CHUNK_SCORE_FOR_GROUNDED or coverage_ratio < MIN_QUERY_COVERAGE:
+    lexical_ok = best_chunk_score >= MIN_CHUNK_SCORE_FOR_GROUNDED and coverage_ratio >= MIN_QUERY_COVERAGE
+    semantic_ok = best_semantic_score >= MIN_SEMANTIC_SIMILARITY
+    if not (lexical_ok or semantic_ok):
         return _insufficient_evidence_answer(normalized_question)
 
-    candidate_sentences = _dedupe_sentences(_split_sentences(combined_context))
+    llm_answer = _synthesize_with_llm(normalized_question, chunks)
+    if llm_answer:
+        answer = llm_answer
+        generation_mode = "llm"
+    else:
+        candidate_sentences = _dedupe_sentences(_split_sentences(combined_context))
 
-    ranked_sentences = sorted(
-        candidate_sentences,
-        key=lambda sentence: _score_sentence(sentence, query_tokens),
-        reverse=True,
-    )
+        ranked_sentences = sorted(
+            candidate_sentences,
+            key=lambda sentence: _score_sentence(sentence, query_tokens),
+            reverse=True,
+        )
 
-    selected_sentences = []
-    word_total = 0
-    for sentence in ranked_sentences:
-        sentence_score = _score_sentence(sentence, query_tokens)
-        if sentence_score < MIN_SENTENCE_SCORE_FOR_GROUNDED:
-            continue
-        selected_sentences.append(sentence)
-        word_total += len(sentence.split())
-        if word_total >= 85:
-            break
+        selected_sentences = []
+        word_total = 0
+        for sentence in ranked_sentences:
+            sentence_score = _score_sentence(sentence, query_tokens)
+            if sentence_score < MIN_SENTENCE_SCORE_FOR_GROUNDED and not semantic_ok:
+                continue
+            selected_sentences.append(sentence)
+            word_total += len(sentence.split())
+            if word_total >= 85:
+                break
 
-    if not selected_sentences:
-        return _insufficient_evidence_answer(normalized_question)
+        if not selected_sentences:
+            return _insufficient_evidence_answer(normalized_question)
 
-    answer = " ".join(selected_sentences).strip()
-    answer = _trim_to_word_range(answer, min_words=45, max_words=120, fallback_text="")
+        answer = " ".join(selected_sentences).strip()
+        answer = _trim_to_word_range(answer, min_words=45, max_words=120, fallback_text="")
+        generation_mode = "extractive"
 
     source_chunks = [
         {
@@ -409,5 +542,7 @@ def answer_question_from_transcript(question, transcript_text, transcript_segmen
         "sources": source_chunks,
         "word_count": len(answer.split()),
         "grounded": True,
-        "confidence": "high" if best_chunk_score >= (MIN_CHUNK_SCORE_FOR_GROUNDED + 0.9) else "medium",
+        "confidence": "high" if (best_chunk_score >= (MIN_CHUNK_SCORE_FOR_GROUNDED + 0.9) or best_semantic_score >= 0.55) else "medium",
+        "retrieval_mode": "hybrid-semantic" if used_semantic else "lexical",
+        "generation_mode": generation_mode,
     }

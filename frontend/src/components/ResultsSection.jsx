@@ -28,21 +28,39 @@ export default function ResultsSection({
   includeKeyPoints,
   timeKeyPoints,
   speakerDiarization,
+  onReset,
 }) {
   return (
     <div id="results-section" className="mt-8">
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 md:gap-8">
         <div className="xl:col-span-1 bg-white/95 backdrop-blur-sm p-4 md:p-5 rounded-2xl shadow-lg border border-slate-200 h-fit">
-          <h2 className="text-xl font-semibold mb-4 text-slate-800" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
-            Video Preview
-          </h2>
-          <video
-            id="video-player"
-            className="w-full rounded-lg"
-            controls
-            ref={videoPlayerRef}
-            src={previewURL || undefined}
-          />
+          <div className="flex items-center justify-between mb-4">
+            <h2 className="text-xl font-semibold text-slate-800" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+              Video Preview
+            </h2>
+            {onReset && (
+              <button
+                type="button"
+                onClick={onReset}
+                className="text-xs font-semibold text-slate-600 hover:text-slate-900 border border-slate-300 rounded-lg px-2.5 py-1 hover:bg-slate-50"
+              >
+                New Video
+              </button>
+            )}
+          </div>
+          {previewURL ? (
+            <video
+              id="video-player"
+              className="w-full rounded-lg"
+              controls
+              ref={videoPlayerRef}
+              src={previewURL}
+            />
+          ) : (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-sm text-slate-500">
+              Video preview is available for local file uploads. Remote URL videos are transcribed and summarized on the backend.
+            </div>
+          )}
         </div>
 
         <div className="xl:col-span-2 bg-white/95 backdrop-blur-sm p-5 md:p-6 rounded-2xl shadow-lg border border-slate-200">
