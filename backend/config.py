@@ -1,6 +1,13 @@
 import os
 from pathlib import Path
 
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).resolve().parent / ".env")
+except ImportError:
+    pass
+
 
 def parse_bool(value, default=True):
     if value is None:
@@ -24,7 +31,11 @@ ALLOWED_VIDEO_EXTENSIONS = {
     if ext.strip()
 }
 CLEANUP_TEMP_FILES = parse_bool(os.getenv("CLEANUP_TEMP_FILES", "true"), default=True)
+DB_BACKEND = os.getenv("DB_BACKEND", "auto").strip().lower() or "auto"
 DB_POOL_SIZE = max(1, int(os.getenv("DB_POOL_SIZE", "5")))
+SQLITE_DB_PATH = os.getenv("SQLITE_DB_PATH", str(OUTPUT_DIR / "job_history.sqlite3")).strip() or str(
+    OUTPUT_DIR / "job_history.sqlite3"
+)
 
 ALLOWED_ORIGINS = [
     origin.strip().rstrip("/")

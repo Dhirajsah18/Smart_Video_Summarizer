@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from pathlib import Path
 from uuid import uuid4
 
@@ -21,6 +22,7 @@ from utils.video_downloader import VideoDownloadError, download_video_from_url, 
 from utils.video_pipeline import format_timestamp, process_video_pipeline, update_job_safe
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _validate_processing_options(
@@ -229,6 +231,7 @@ async def process_video(
             video_path.unlink(missing_ok=True)
         raise
     except Exception as exc:
+        logger.exception("Unhandled error in /process-video")
         if video_path.exists():
             video_path.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail="Failed to process video.") from exc

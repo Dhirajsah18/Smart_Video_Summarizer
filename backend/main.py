@@ -10,6 +10,7 @@ from config import (
     ALLOWED_ORIGIN_REGEX,
     ALLOW_ALL_ORIGINS,
     ASYNC_VIDEO_PROCESSING,
+    DB_BACKEND,
     DB_POOL_SIZE,
     MYSQL_DATABASE,
     MYSQL_HOST,
@@ -18,6 +19,7 @@ from config import (
     MYSQL_TABLE,
     MYSQL_USER,
     OUTPUT_DIR,
+    SQLITE_DB_PATH,
     VIDEO_PROCESSING_WORKERS,
 )
 from routes import video_router
@@ -44,6 +46,8 @@ app.state.job_store = JobStore(
     database=MYSQL_DATABASE,
     table_name=MYSQL_TABLE,
     pool_size=DB_POOL_SIZE,
+    backend=DB_BACKEND,
+    sqlite_path=SQLITE_DB_PATH,
 )
 app.state.processing_executor = ThreadPoolExecutor(max_workers=VIDEO_PROCESSING_WORKERS)
 app.state.async_video_processing = ASYNC_VIDEO_PROCESSING
@@ -76,15 +80,16 @@ def startup_health_check():
         "error": db_error,
     }
 
+    db_type = getattr(app.state.job_store, "active_backend", "mysql")
     payload = {
         "status": "ok" if db_connected else "degraded",
         "service": "ai-video-summarizer-backend",
         "db": {
-            "type": "mysql",
+            "type": db_type,
             "connected": db_connected,
-            "host": MYSQL_HOST,
-            "port": MYSQL_PORT,
-            "database": MYSQL_DATABASE,
+            "host": MYSQL_HOST if db_type == "mysql" else "local",
+            "port": MYSQL_PORT if db_type == "mysql" else None,
+            "database": MYSQL_DATABASE if db_type == "mysql" else str(SQLITE_DB_PATH),
             "table": MYSQL_TABLE,
             "checked_at": checked_at,
             "error": db_error,

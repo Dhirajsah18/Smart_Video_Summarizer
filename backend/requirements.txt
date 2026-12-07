@@ -2,6 +2,7 @@ fastapi
 uvicorn 
 gunicorn
 python-multipart 
+python-dotenv
 moviepy 
 openai-whisper 
 faster-whisper

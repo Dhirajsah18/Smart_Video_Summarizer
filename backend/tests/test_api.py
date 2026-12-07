@@ -98,3 +98,24 @@ def test_ask_video_endpoint(monkeypatch):
     data = res.json()
     assert data["grounded"] is True
     assert "Whisper" in data["answer"]
+
+
+def test_sqlite_job_store_crud(tmp_path):
+    from utils.job_store import JobStore
+
+    db_file = tmp_path / "test_jobs.sqlite3"
+    store = JobStore(backend="sqlite", sqlite_path=str(db_file))
+    store._initialize()
+    assert store.check_connection() is True
+
+    store.create_job(job_id="job-1", filename="sample.mp4", status="queued", stage="uploading", progress=5)
+    job = store.get_job("job-1")
+    assert job["filename"] == "sample.mp4"
+    assert job["progress"] == 5
+
+    store.update_job("job-1", status="completed", stage="completed", progress=100, result={"summary": "Done"})
+    updated = store.get_job("job-1")
+    assert updated["status"] == "completed"
+    assert updated["result"]["summary"] == "Done"
+    assert len(store.list_jobs()) == 1
+    store.close()

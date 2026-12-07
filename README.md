@@ -28,9 +28,11 @@ AI-powered full-stack app that processes videos and returns:
 
 ```text
 AI-video_summarizer/
+├── .github/
+│   └── workflows/
+│       └── ci.yml
 ├── README.md
 ├── backend/
-│   ├── .env
 │   ├── .env.example
 │   ├── config.py
 │   ├── Dockerfile
@@ -38,48 +40,44 @@ AI-video_summarizer/
 │   ├── render-build.sh
 │   ├── requirements.txt
 │   ├── schemas.py
-│   ├── outputs/
-│   │   ├── audio.wav
-│   │   └── job_history.sqlite3
 │   ├── routes/
 │   │   ├── __init__.py
 │   │   └── video.py
+│   ├── tests/
+│   │   ├── test_api.py
+│   │   └── test_rag.py
 │   ├── uploads/
-│   ├── utils/
-│   │   ├── diarize.py
-│   │   ├── extract_audio.py
-│   │   ├── job_store.py
-│   │   ├── moderation.py
-│   │   ├── rag.py
-│   │   ├── summarize.py
-│   │   ├── transcribe.py
-│   │   └── video_pipeline.py
-│   ├── venv/                # local Python environment
-│   └── __pycache__/
+│   └── utils/
+│       ├── diarize.py
+│       ├── extract_audio.py
+│       ├── job_store.py
+│       ├── moderation.py
+│       ├── rag.py
+│       ├── summarize.py
+│       ├── transcribe.py
+│       ├── video_downloader.py
+│       └── video_pipeline.py
 └── frontend/
-    ├── .env
     ├── .env.example
-    ├── README.md
     ├── eslint.config.js
     ├── index.html
     ├── package.json
-    ├── package-lock.json
     ├── vite.config.js
-    ├── public/
-    ├── src/
-    │   ├── api.js
-    │   ├── App.jsx
-    │   ├── index.css
-    │   ├── main.jsx
-    │   ├── assets/
-    │   └── components/
-    │       ├── AppHeader.jsx
-    │       ├── ProcessingProgress.jsx
-    │       ├── QuestionAnswerPanel.jsx
-    │       ├── ResultsSection.jsx
-    │       └── UploadSection.jsx
-    ├── dist/                # production build output
-    └── node_modules/        # installed frontend dependencies
+    └── src/
+        ├── api.js
+        ├── App.jsx
+        ├── index.css
+        ├── main.jsx
+        ├── hooks/
+        │   └── useVideoJob.js
+        ├── utils/
+        │   └── exportSummary.js
+        └── components/
+            ├── AppHeader.jsx
+            ├── ProcessingProgress.jsx
+            ├── QuestionAnswerPanel.jsx
+            ├── ResultsSection.jsx
+            └── UploadSection.jsx
 ```
 
 ## Features
@@ -123,12 +121,12 @@ ffmpeg -version
 
 ```powershell
 cd backend
-python -m venv .venv
+py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
 
-Create or update `backend/.env`:
+Create or update `backend/.env` (see `backend/.env.example` for all options):
 
 ```env
 MYSQL_HOST=127.0.0.1
@@ -137,13 +135,19 @@ MYSQL_USER=root
 MYSQL_PASSWORD=
 MYSQL_DATABASE=ai_video_summarizer
 MYSQL_TABLE=video_jobs
+DB_POOL_SIZE=5
 
 ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174
 ALLOWED_ORIGIN_REGEX=^https?://(localhost|127\.0\.0\.1)(:\d+)?$
 
 ASYNC_VIDEO_PROCESSING=true
 VIDEO_PROCESSING_WORKERS=2
+MAX_UPLOAD_SIZE_MB=250
+ALLOWED_VIDEO_EXTENSIONS=.mp4,.mov,.avi,.mkv,.webm,.m4v
+CLEANUP_TEMP_FILES=true
 
+TRANSCRIBE_BACKEND=auto
+FASTER_WHISPER_COMPUTE_TYPE=int8
 WHISPER_MODEL=base
 WHISPER_ENGLISH_MODEL=base.en
 WHISPER_BEAM_SIZE=1
@@ -154,6 +158,12 @@ FAST_PROCESSING_MODE=true
 SUMMARIZER_MODEL=sshleifer/distilbart-cnn-12-6
 FAST_SUMMARY_TRIGGER_WORDS=1800
 FAST_KEY_POINT_TRIGGER_SEGMENTS=40
+
+RAG_USE_EMBEDDINGS=true
+RAG_EMBEDDING_MODEL=all-MiniLM-L6-v2
+RAG_LLM_API_URL=
+RAG_LLM_API_KEY=
+RAG_LLM_MODEL=gpt-4o-mini
 ```
 
 Run backend:
@@ -181,13 +191,22 @@ Run frontend:
 npm run dev
 ```
 
-## API Endpoints
+## Testing & CI
 
-- `GET /` health check
-- `POST /process-video` upload and process video
-- `GET /video-jobs/{job_id}` get job status/result
-- `GET /video-jobs` list recent jobs
-- `POST /ask-video` ask question from transcript context
+Run backend unit/API tests:
+
+```powershell
+cd backend
+pytest tests -v
+```
+
+Run frontend lint and production build:
+
+```powershell
+cd frontend
+npm run lint
+npm run build
+```
 
 ## Production Notes
 
